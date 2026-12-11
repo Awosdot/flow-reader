@@ -307,7 +307,7 @@ class ReaderActivity : AppCompatActivity() {
     private fun maybeLoadMore() {
         if (!loadedAny) return
         val lv = lm.findLastVisibleItemPosition()
-        if (lv >= items.size - 1 - 6) loadNext()
+        if (lv >= items.size - 1 - 14) loadNext()
     }
 
     // Progress, read marks, resume

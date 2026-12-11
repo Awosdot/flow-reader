@@ -5,7 +5,6 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
-import android.graphics.Matrix
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
@@ -18,6 +17,8 @@ import android.text.TextUtils
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.widget.EditText
+import android.widget.Toast
 import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.ImageView
@@ -30,6 +31,9 @@ import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.RecyclerView
+
+fun fmtSize(b: Long): String =
+    if (b >= 1_000_000_000L) String.format("%.1f GB", b / 1e9) else String.format("%d MB", maxOf(1L, b / 1_000_000L))
 
 class MainActivity : AppCompatActivity() {
 
@@ -46,10 +50,19 @@ class MainActivity : AppCompatActivity() {
     private val observers = ArrayList<FileObserver>()
     private val refreshTask = Runnable { refresh() }
     private var asked = false
+    private lateinit var selBar: LinearLayout
+    private lateinit var selCount: TextView
+    private lateinit var selMark: TextView
+    private val selected = LinkedHashSet<String>()
+    private var selecting = false
+    private var query = ""
+    private var allSeries: List<Series> = emptyList()
+    private var pendingDelete: List<Pdf>? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         store = PdfStore(this)
+        Covers.init(applicationContext)
         val fg = ContextCompat.getColor(this, R.color.fg)
 
         val root = FrameLayout(this)
@@ -87,6 +100,8 @@ class MainActivity : AppCompatActivity() {
         topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             addView(link("Stats") { showStats() })
+            addView(link("Find") { askQuery() })
+            addView(link("Clean up") { cleanUpRead() })
             addView(sortButton)
             addView(link("Folder") { pickFolder() })
         }
@@ -94,6 +109,27 @@ class MainActivity : AppCompatActivity() {
             topMargin = dp(4)
             rightMargin = dp(4)
         })
+
+        selCount = TextView(this).apply {
+            textSize = 16f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(fg)
+            setPadding(dp(16), 0, dp(8), 0)
+        }
+        selMark = link("Mark read") { markSelected() }
+        selBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(ContextCompat.getColor(this@MainActivity, R.color.bg))
+            elevation = dp(4).toFloat()
+            visibility = View.GONE
+            addView(selCount, LinearLayout.LayoutParams(0, WRAP, 1f))
+            addView(link("Select all") { selectAll() })
+            addView(selMark)
+            addView(link("Delete") { deleteSelected() })
+            addView(link("Cancel") { setSelecting(false) })
+        }
+        root.addView(selBar, FrameLayout.LayoutParams(MATCH, dp(52), Gravity.TOP))
 
         streakView = TextView(this).apply {
             textSize = 13f
@@ -110,7 +146,7 @@ class MainActivity : AppCompatActivity() {
             visibility = View.GONE
         }
         val permText = TextView(this).apply {
-            text = "Glide Flow needs access to your files so it can find the PDFs Telegram downloads. It only reads, and has no internet access."
+            text = "Glide Flow needs access to your files so it can find the PDFs Telegram downloads. It has no internet access, and only deletes files when you tell it to."
             textSize = 17f
             gravity = Gravity.CENTER
             setTextColor(fg)
@@ -153,8 +189,22 @@ class MainActivity : AppCompatActivity() {
         requestCode: Int, permissions: Array<out String>, grantResults: IntArray
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == 2) {
+            val files = pendingDelete
+            pendingDelete = null
+            if (files != null && grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+                doDelete(files)
+            } else if (files != null) {
+                Toast.makeText(this, "Allow file access to delete files", Toast.LENGTH_LONG).show()
+            }
+            return
+        }
         refresh()
         startWatching()
+    }
+
+    override fun onBackPressed() {
+        if (selecting) setSelecting(false) else super.onBackPressed()
     }
 
     override fun onStart() {
@@ -202,17 +252,23 @@ class MainActivity : AppCompatActivity() {
             return
         }
         permBox.visibility = View.GONE
-        topBar.visibility = View.VISIBLE
-        streakView.visibility = View.VISIBLE
+        topBar.visibility = if (selecting) View.GONE else View.VISIBLE
+        streakView.visibility = if (selecting) View.GONE else View.VISIBLE
         sortButton.text = if (store.sortMode() == "az") "A to Z" else "Recent"
         val streak = store.streak()
-        streakView.text = if (streak > 0) "$streak day streak" else ""
-        val list = store.series()
+        val streakText = if (streak > 0) "$streak day streak" else ""
+        streakView.text = if (query.isNotEmpty()) streakText + (if (streakText.isEmpty()) "" else "   ") + "Search: $query" else streakText
+        allSeries = store.series()
+        selected.retainAll(allSeries.map { it.key }.toSet())
+        val list = if (query.isEmpty()) allSeries else allSeries.filter { it.name.contains(query, ignoreCase = true) }
         shelf.submit(list)
+        updateSelBar()
+        Covers.prewarm(allSeries.map { it.episodes.first().file })
         if (list.isEmpty()) {
             grid.visibility = View.GONE
             emptyBox.visibility = View.VISIBLE
-            message.text = "No PDFs found yet.\n\nLooking in:\n" + store.describe() +
+            message.text = if (allSeries.isNotEmpty()) "Nothing matches \"$query\"." else
+                "No PDFs found yet.\n\nLooking in:\n" + store.describe() +
                 "\n\nIf your Telegram PDFs are somewhere else, tap Choose folder."
         } else {
             emptyBox.visibility = View.GONE
@@ -236,9 +292,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showStats() {
+        val files = allSeries.flatMap { it.episodes }
+        val lib = "Library: ${allSeries.size} series, ${files.size} episodes, ${fmtSize(files.sumOf { it.file.length() })}\n\n"
         AlertDialog.Builder(this)
             .setTitle("Your reading")
-            .setMessage(store.statsText() + "\n\nTip: long press a series on the shelf to mark all of it as read.")
+            .setMessage(lib + store.statsText() + "\n\nTip: long press a series to select it, then mark it read or delete it. Clean up deletes every episode you have read.")
             .setPositiveButton("Close", null)
             .show()
     }
@@ -252,6 +310,143 @@ class MainActivity : AppCompatActivity() {
 
     private fun open(pdf: Pdf) {
         startActivity(Intent(this, ReaderActivity::class.java).putExtra("path", pdf.file.path))
+    }
+
+    // Search
+
+    private fun askQuery() {
+        val input = EditText(this).apply {
+            setText(query)
+            setSingleLine()
+            hint = "Part of a title"
+            setPadding(dp(24), dp(16), dp(24), dp(16))
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Find a series")
+            .setView(input)
+            .setPositiveButton("Search") { _, _ ->
+                query = input.text.toString().trim()
+                refresh()
+            }
+            .setNeutralButton("Clear") { _, _ ->
+                query = ""
+                refresh()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    // Selecting and deleting
+
+    private fun setSelecting(on: Boolean) {
+        selecting = on
+        if (!on) selected.clear()
+        selBar.visibility = if (on) View.VISIBLE else View.GONE
+        topBar.visibility = if (on) View.GONE else View.VISIBLE
+        streakView.visibility = if (on) View.GONE else View.VISIBLE
+        updateSelBar()
+        shelf.notifyDataSetChanged()
+    }
+
+    private fun chosen(): List<Series> = allSeries.filter { it.key in selected }
+
+    private fun updateSelBar() {
+        val c = chosen()
+        selCount.text = if (c.isEmpty()) "Tap to select" else "${c.size} selected"
+        val allRead = c.isNotEmpty() && c.all { s -> s.episodes.all { store.isRead(it.file) } }
+        selMark.text = if (allRead) "Mark unread" else "Mark read"
+    }
+
+    private fun toggle(s: Series, pos: Int) {
+        if (!selected.remove(s.key)) selected.add(s.key)
+        updateSelBar()
+        shelf.notifyItemChanged(pos)
+    }
+
+    private fun selectAll() {
+        val visible = shelf.current()
+        if (selected.containsAll(visible.map { it.key })) selected.clear() else selected.addAll(visible.map { it.key })
+        updateSelBar()
+        shelf.notifyDataSetChanged()
+    }
+
+    private fun markSelected() {
+        val c = chosen()
+        if (c.isEmpty()) return
+        val allRead = c.all { s -> s.episodes.all { store.isRead(it.file) } }
+        for (s in c) store.setSeriesRead(s, !allRead)
+        setSelecting(false)
+        refresh()
+    }
+
+    private fun deleteSelected() {
+        val c = chosen()
+        if (c.isEmpty()) {
+            Toast.makeText(this, "Select at least one series first", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val label = if (c.size == 1) "\"${c[0].name}\"" else "${c.size} series"
+        confirmDelete(c.flatMap { it.episodes }, label)
+    }
+
+    /** Delete every episode you have marked as read, in every series. */
+    private fun cleanUpRead() {
+        val files = allSeries.flatMap { it.episodes }.filter { store.isRead(it.file) }
+        val n = allSeries.count { s -> s.episodes.any { store.isRead(it.file) } }
+        if (files.isEmpty()) {
+            AlertDialog.Builder(this)
+                .setTitle("Clean up")
+                .setMessage("Nothing to clean up yet. Finish an episode, or long press a series and choose Mark read, and it will show up here.")
+                .setPositiveButton("OK", null)
+                .show()
+            return
+        }
+        confirmDelete(files, "${files.size} read episodes from $n series")
+    }
+
+    private fun confirmDelete(files: List<Pdf>, label: String) {
+        val bytes = files.sumOf { it.file.length() }
+        AlertDialog.Builder(this)
+            .setTitle("Delete ${files.size} files?")
+            .setMessage("$label.\n\nThis frees ${fmtSize(bytes)}. The PDFs are removed from your device, and this cannot be undone.")
+            .setPositiveButton("Delete") { _, _ -> startDelete(files) }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun startDelete(files: List<Pdf>) {
+        val ok = ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE) ==
+            PackageManager.PERMISSION_GRANTED
+        if (ok) {
+            doDelete(files)
+        } else {
+            pendingDelete = files
+            ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE), 2)
+        }
+    }
+
+    private fun doDelete(files: List<Pdf>) {
+        Thread {
+            var done = 0
+            var freed = 0L
+            for (p in files) {
+                val size = p.file.length()
+                if (p.file.delete()) {
+                    done++
+                    freed += size
+                    store.forget(p.file)
+                    Covers.forget(p.file)
+                }
+            }
+            val failed = files.size - done
+            handler.post {
+                var msg = "Deleted $done files, freed ${fmtSize(freed)}"
+                if (failed > 0) msg += ". $failed could not be deleted (Android refused)"
+                Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+                setSelecting(false)
+                refresh()
+            }
+        }.start()
     }
 
     /** Episode list for one series: tap any episode to start there. */
@@ -304,6 +499,7 @@ class MainActivity : AppCompatActivity() {
     class CardVH(
         val card: LinearLayout,
         val cover: ImageView,
+        val badge: TextView,
         val name: TextView,
         val sub: TextView,
         val bar: ProgressBar,
@@ -317,6 +513,8 @@ class MainActivity : AppCompatActivity() {
             items = l
             notifyDataSetChanged()
         }
+
+        fun current(): List<Series> = items
 
         override fun getItemCount() = items.size
 
@@ -338,10 +536,21 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             val cover = ImageView(c).apply {
-                scaleType = ImageView.ScaleType.MATRIX
+                scaleType = ImageView.ScaleType.CENTER_CROP
                 setBackgroundColor(Color.parseColor(if (night) "#2A2B31" else "#E3E6EE"))
             }
-            card.addView(cover, LinearLayout.LayoutParams(MATCH, c.dp(190)))
+            val badge = TextView(c).apply {
+                gravity = Gravity.CENTER
+                textSize = 16f
+                setTextColor(Color.WHITE)
+                visibility = View.GONE
+            }
+            val coverBox = FrameLayout(c)
+            coverBox.addView(cover, FrameLayout.LayoutParams(MATCH, MATCH))
+            coverBox.addView(badge, FrameLayout.LayoutParams(c.dp(30), c.dp(30), Gravity.TOP or Gravity.START).apply {
+                setMargins(c.dp(8), c.dp(8), 0, 0)
+            })
+            card.addView(coverBox, LinearLayout.LayoutParams(MATCH, c.dp(190)))
 
             val body = LinearLayout(c).apply {
                 orientation = LinearLayout.VERTICAL
@@ -373,7 +582,7 @@ class MainActivity : AppCompatActivity() {
             body.addView(bar, LinearLayout.LayoutParams(MATCH, c.dp(3)).apply { topMargin = c.dp(8) })
             body.addView(action, LinearLayout.LayoutParams(WRAP, WRAP))
             card.addView(body, LinearLayout.LayoutParams(MATCH, WRAP))
-            return CardVH(card, cover, name, sub, bar, action)
+            return CardVH(card, cover, badge, name, sub, bar, action)
         }
 
         override fun onBindViewHolder(h: CardVH, position: Int) {
@@ -398,23 +607,40 @@ class MainActivity : AppCompatActivity() {
             }
 
             h.cover.setImageDrawable(null)
-            h.cover.tag = cont.file.path
-            Thumbs.load(cont.file, 420) { t ->
-                val bmp = t.bitmap
-                if (bmp != null) {
-                    h.cover.post {
-                        if (h.cover.tag == cont.file.path && h.cover.width > 0) {
-                            h.cover.setImageBitmap(bmp)
-                            val sc = h.cover.width.toFloat() / bmp.width
-                            h.cover.imageMatrix = Matrix().apply { setScale(sc, sc) }
-                        }
-                    }
-                }
+            val coverFile = s.episodes.first().file
+            h.cover.tag = coverFile.path
+            Covers.get(coverFile) { bmp ->
+                if (bmp != null && h.cover.tag == coverFile.path) h.cover.setImageBitmap(bmp)
             }
 
-            h.card.setOnClickListener { open(cont) }
+            val sel = selecting && s.key in selected
+            h.badge.visibility = if (selecting) View.VISIBLE else View.GONE
+            h.badge.text = if (sel) "\u2713" else ""
+            h.badge.background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                if (sel) {
+                    setColor(ContextCompat.getColor(h.card.context, R.color.accent))
+                    setStroke(h.card.context.dp(2), Color.WHITE)
+                } else {
+                    setColor(Color.parseColor("#66000000"))
+                    setStroke(h.card.context.dp(2), Color.WHITE)
+                }
+            }
+            h.card.alpha = if (selecting && !sel) 0.7f else 1f
+
+            h.card.setOnClickListener {
+                val pos = h.adapterPosition
+                if (pos == RecyclerView.NO_POSITION) return@setOnClickListener
+                if (selecting) toggle(s, pos) else open(cont)
+            }
             h.card.setOnLongClickListener {
-                showSeriesMenu(s)
+                if (!selecting) {
+                    selected.add(s.key)
+                    setSelecting(true)
+                } else {
+                    val pos = h.adapterPosition
+                    if (pos != RecyclerView.NO_POSITION) toggle(s, pos)
+                }
                 true
             }
             h.action.setOnClickListener { showEpisodes(s) }

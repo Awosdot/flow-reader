@@ -344,6 +344,10 @@ class PdfStore(context: Context) {
             "Best streak: ${bestStreak()} days"
     }
 
+    fun forget(f: File) {
+        prefs.edit().remove("r:" + f.path).remove("p:" + f.path).apply()
+    }
+
     fun isRead(f: File): Boolean = prefs.getBoolean("r:" + f.path, false)
     fun setRead(f: File, v: Boolean) = prefs.edit().putBoolean("r:" + f.path, v).apply()
     fun lastPage(f: File): Int = prefs.getInt("p:" + f.path, 0)
