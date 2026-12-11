@@ -3,6 +3,7 @@ package com.awoo.glideflow
 import android.content.res.ColorStateList
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.graphics.Matrix
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.graphics.pdf.PdfRenderer
@@ -31,6 +32,10 @@ import java.io.File
 import java.util.concurrent.Executors
 import kotlin.math.abs
 
+// A page is cut into slices of at most this many pixels, so tall strips are drawn at full
+// sharpness (one pixel of PDF per screen pixel) and no single bitmap gets huge.
+private const val MAX_SLICE_PIXELS = 1_800_000
+
 /**
  * Seamless reader: every episode of a series sits in ONE long scroll, separated by a small
  * header. Tap the lower part of the screen to scroll down, the top strip to scroll up.
@@ -49,13 +54,14 @@ class ReaderActivity : AppCompatActivity() {
         var headerIdx = -1
         var startIdx = -1
         var lastIdx = -1
+        var pageItem = IntArray(0) // adapter index of the first slice of each page
         var finished = false
         var failed = false
     }
 
     private sealed class Item {
         class Header(val seg: Int) : Item()
-        class Page(val seg: Int, val page: Int, val ratio: Float) : Item()
+        class Page(val seg: Int, val page: Int, val ratio: Float, val part: Int, val parts: Int) : Item()
         object Footer : Item()
     }
 
@@ -70,7 +76,7 @@ class ReaderActivity : AppCompatActivity() {
 
     private val main = Handler(Looper.getMainLooper())
     private val exec = Executors.newSingleThreadExecutor()
-    private val cache = object : LruCache<String, Bitmap>(40 * 1024 * 1024) {
+    private val cache = object : LruCache<String, Bitmap>(48 * 1024 * 1024) {
         override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
     }
     private val sessions = HashMap<Int, Session>() // only touched on the exec thread
@@ -263,11 +269,18 @@ class ReaderActivity : AppCompatActivity() {
             seg.finished = true
         } else {
             seg.pages = ratios.size
-            for (i in ratios.indices) add.add(Item.Page(idx, i, ratios[i]))
+            val w = viewWidth()
+            val starts = IntArray(ratios.size)
+            for (i in ratios.indices) {
+                starts[i] = at + add.size
+                val parts = sliceCount(ratios[i], w)
+                for (k in 0 until parts) add.add(Item.Page(idx, i, ratios[i], k, parts))
+            }
+            seg.pageItem = starts
         }
         seg.headerIdx = at
         seg.startIdx = at + 1
-        seg.lastIdx = at + seg.pages
+        seg.lastIdx = at + add.size - 1
         items.addAll(at, add)
         adapter.notifyItemRangeInserted(at, add.size)
         nextToLoad = idx + 1
@@ -277,7 +290,7 @@ class ReaderActivity : AppCompatActivity() {
             val file = seg.pdf.file
             var page = if (store.isRead(file)) 0 else store.lastPage(file)
             if (page >= seg.pages) page = 0
-            val pos = if (page <= 0) seg.headerIdx else seg.startIdx + page
+            val pos = if (page <= 0 || page >= seg.pageItem.size) seg.headerIdx else seg.pageItem[page]
             lm.scrollToPositionWithOffset(pos, 0)
             current = idx
             store.setLast(file)
@@ -327,7 +340,7 @@ class ReaderActivity : AppCompatActivity() {
             k++
         }
         val s = segs[cur]
-        bar.progress = if (fi is Item.Page && s.pages > 0) (fi.page + 1) * 1000 / s.pages else 0
+        bar.progress = if (fi is Item.Page && s.pages > 0) ((fi.page + (fi.part + 1f) / fi.parts) * 1000f / s.pages).toInt() else 0
     }
 
     private fun reachedEnd(s: Seg, lv: Int): Boolean {
@@ -387,8 +400,7 @@ class ReaderActivity : AppCompatActivity() {
         if (segs[k].lastIdx >= 0 && reachedEnd(segs[k], lv) && k + 1 < segs.size && segs[k + 1].lastIdx >= 0) k++
         val s = segs[k]
         val last = items.getOrNull(s.lastIdx) as? Item.Page ?: return
-        val w = if (rv.width > 0) rv.width else resources.displayMetrics.widthPixels
-        val h = (w * last.ratio).toInt()
+        val h = sliceHeight(last, viewWidth())
         lm.scrollToPositionWithOffset(s.lastIdx, rv.height - h)
     }
 
@@ -414,25 +426,41 @@ class ReaderActivity : AppCompatActivity() {
         rv.smoothScrollBy(0, dir * (rv.height * 0.85f).toInt(), DecelerateInterpolator(), 260)
     }
 
-    // Rendering
+    // Slicing and rendering
 
-    private fun render(key: String, seg: Int, page: Int, w: Int, h: Int, img: ImageView) {
+    private fun viewWidth(): Int = if (rv.width > 0) rv.width else resources.displayMetrics.widthPixels
+
+    /** How many slices a page of this shape needs at this width. */
+    private fun sliceCount(ratio: Float, w: Int): Int {
+        val full = (w * ratio).toInt().coerceAtLeast(1)
+        val rows = maxOf(1024, MAX_SLICE_PIXELS / maxOf(w, 1))
+        return (full + rows - 1) / rows
+    }
+
+    /** Pixel height of one slice when the page is w pixels wide. */
+    private fun sliceHeight(p: Item.Page, w: Int): Int {
+        val full = (w * p.ratio).toInt().coerceAtLeast(1)
+        val per = (full + p.parts - 1) / p.parts
+        return minOf(per, full - p.part * per).coerceAtLeast(1)
+    }
+
+    private fun render(key: String, item: Item.Page, w: Int, h: Int, img: ImageView) {
         exec.execute {
             if (img.tag != key) return@execute
             try {
-                val s = sessionFor(seg)
-                var bw = w
-                var bh = h
-                if (bh > 4096) {
-                    val f = 4096f / bh
-                    bh = 4096
-                    bw = (w * f).toInt().coerceAtLeast(1)
-                }
-                val bmp = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888)
+                val s = sessionFor(item.seg)
+                val full = (w * item.ratio).toInt().coerceAtLeast(1)
+                val per = (full + item.parts - 1) / item.parts
+                val top = item.part * per
+                val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
                 bmp.eraseColor(Color.WHITE)
-                val p = s.r.openPage(page)
+                val p = s.r.openPage(item.page)
                 try {
-                    p.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                    // Scale the whole page to the full pixel size, then slide it up so this slice lines up
+                    val m = Matrix()
+                    m.setScale(w.toFloat() / p.width, full.toFloat() / p.height)
+                    m.postTranslate(0f, -top.toFloat())
+                    p.render(bmp, null, m, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
                 } finally {
                     p.close()
                 }
@@ -496,22 +524,22 @@ class ReaderActivity : AppCompatActivity() {
                 }
                 is Item.Page -> {
                     val img = (holder as PageVH).img
-                    val w = if (rv.width > 0) rv.width else resources.displayMetrics.widthPixels
-                    val h = (w * it.ratio).toInt().coerceAtLeast(1)
+                    val w = viewWidth()
+                    val h = sliceHeight(it, w)
                     val lp = img.layoutParams
                     if (lp.height != h || lp.width != MATCH) {
                         lp.width = MATCH
                         lp.height = h
                         img.layoutParams = lp
                     }
-                    val key = "${it.seg}:${it.page}"
+                    val key = "${it.seg}:${it.page}:${it.part}"
                     img.tag = key
                     val hit = cache.get(key)
                     if (hit != null) {
                         img.setImageBitmap(hit)
                     } else {
                         img.setImageDrawable(null)
-                        render(key, it.seg, it.page, w, h, img)
+                        render(key, it, w, h, img)
                     }
                 }
                 else -> {
